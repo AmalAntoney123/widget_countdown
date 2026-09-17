@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:home_widget/home_widget.dart';
 import 'package:dynamic_color/dynamic_color.dart';
 import 'nothing_widget_ui.dart';
@@ -67,10 +68,14 @@ class WidgetConfiguratorPage extends StatefulWidget {
 enum _ThemeMode { system, dark, light, glass }
 
 class _WidgetConfiguratorPageState extends State<WidgetConfiguratorPage> {
+  static const _platformChannel = MethodChannel('com.nothing.widget/service');
+
   DateTime _targetDateTime = DateTime(2026, 11, 19);
   _ThemeMode _themeMode = _ThemeMode.system;
   Color _accentColor = const Color(0xFFFF3F3F);
   late Timer _previewTimer;
+  Timer? _debounceSync;
+  bool _isSyncing = false;
 
   static const _accentColors = [
     Color(0xFFFF3F3F), // Nothing Red
@@ -92,12 +97,46 @@ class _WidgetConfiguratorPageState extends State<WidgetConfiguratorPage> {
     _previewTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) setState(() {});
     });
+    _loadSavedData();
   }
 
   @override
   void dispose() {
+    _debounceSync?.cancel();
     _previewTimer.cancel();
     super.dispose();
+  }
+
+  Future<void> _loadSavedData() async {
+    try {
+      final savedMillis = await HomeWidget.getWidgetData<int>('target_date_millis');
+      final savedTheme = await HomeWidget.getWidgetData<String>('theme_mode');
+      final savedAccent = await HomeWidget.getWidgetData<int>('accent_color');
+      if (mounted) {
+        setState(() {
+          if (savedMillis != null && savedMillis > 0) {
+            _targetDateTime = DateTime.fromMillisecondsSinceEpoch(savedMillis);
+          }
+          if (savedTheme != null) {
+            _themeMode = _ThemeMode.values.firstWhere(
+              (e) => e.name == savedTheme,
+              orElse: () => _ThemeMode.system,
+            );
+          }
+          if (savedAccent != null) {
+            _accentColor = Color(savedAccent);
+          }
+        });
+      }
+    } catch (_) {}
+    _syncToWidget(showFeedback: false);
+  }
+
+  void _triggerLiveSync() {
+    _debounceSync?.cancel();
+    _debounceSync = Timer(const Duration(milliseconds: 250), () {
+      _syncToWidget(showFeedback: false);
+    });
   }
 
   // -- Helpers ---------------------------------------------------------------
@@ -140,6 +179,7 @@ class _WidgetConfiguratorPageState extends State<WidgetConfiguratorPage> {
         _targetDateTime = DateTime(picked.year, picked.month, picked.day,
             _targetDateTime.hour, _targetDateTime.minute);
       });
+      _triggerLiveSync();
     }
   }
 
@@ -157,12 +197,15 @@ class _WidgetConfiguratorPageState extends State<WidgetConfiguratorPage> {
         _targetDateTime = DateTime(_targetDateTime.year, _targetDateTime.month,
             _targetDateTime.day, picked.hour, picked.minute);
       });
+      _triggerLiveSync();
     }
   }
 
   // -- Widget Sync -----------------------------------------------------------
 
-  Future<void> _updateHomeScreenWidget() async {
+  Future<void> _syncToWidget({bool showFeedback = false}) async {
+    if (_isSyncing) return;
+    _isSyncing = true;
     try {
       final widgetToRender = Material(
         type: MaterialType.transparency,
@@ -171,6 +214,11 @@ class _WidgetConfiguratorPageState extends State<WidgetConfiguratorPage> {
           child: _buildWidgetUI(),
         ),
       );
+
+      await HomeWidget.saveWidgetData<int>('target_date_millis', _targetDateTime.millisecondsSinceEpoch);
+      await HomeWidget.saveWidgetData<String>('theme_mode', _themeMode.name);
+      await HomeWidget.saveWidgetData<int>('accent_color', _accentColor.toARGB32());
+      await HomeWidget.saveWidgetData<String>('center_code', 'VI');
 
       await HomeWidget.renderFlutterWidget(
         widgetToRender,
@@ -181,9 +229,14 @@ class _WidgetConfiguratorPageState extends State<WidgetConfiguratorPage> {
 
       await HomeWidget.updateWidget(name: 'NothingWidgetProvider');
 
-      if (mounted) {
+      // Start the native real-time foreground service
+      try {
+        await _platformChannel.invokeMethod('startWidgetService');
+      } catch (_) {}
+
+      if (showFeedback && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('WIDGET SYNCED SUCCESSFULLY',
+          content: Text('WIDGET SYNCED IN REAL-TIME',
               style: TextStyle(fontFamily: 'NDot', color: Colors.white, letterSpacing: 1.0)),
           backgroundColor: Colors.black87,
           behavior: SnackBarBehavior.floating,
@@ -191,13 +244,15 @@ class _WidgetConfiguratorPageState extends State<WidgetConfiguratorPage> {
         ));
       }
     } catch (e) {
-      if (mounted) {
+      if (showFeedback && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text('SYNC FAILED: $e', style: const TextStyle(fontFamily: 'NDot')),
           backgroundColor: const Color(0xFFFF3F3F),
           behavior: SnackBarBehavior.floating,
         ));
       }
+    } finally {
+      _isSyncing = false;
     }
   }
 
@@ -218,7 +273,41 @@ class _WidgetConfiguratorPageState extends State<WidgetConfiguratorPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    const _SectionLabel('LIVE PREVIEW'),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const _SectionLabel('LIVE PREVIEW'),
+                        Row(
+                          children: [
+                            Container(
+                              width: 8,
+                              height: 8,
+                              decoration: const BoxDecoration(
+                                color: Color(0xFF00E676),
+                                shape: BoxShape.circle,
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: Color(0x6600E676),
+                                    blurRadius: 6,
+                                    spreadRadius: 2,
+                                  )
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            const Text(
+                              'REAL-TIME SYNC',
+                              style: TextStyle(
+                                fontSize: 10,
+                                letterSpacing: 1.2,
+                                fontWeight: FontWeight.bold,
+                                color: Color(0xFF00E676),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
 
                     // Live Preview
                     Center(
@@ -261,9 +350,12 @@ class _WidgetConfiguratorPageState extends State<WidgetConfiguratorPage> {
 
                     const SizedBox(height: 32),
 
-                    // Sync Button
-                    ElevatedButton(
-                      onPressed: _updateHomeScreenWidget,
+                    // Sync Button & Status
+                    ElevatedButton.icon(
+                      onPressed: () => _syncToWidget(showFeedback: true),
+                      icon: const Icon(Icons.sync, size: 18),
+                      label: const Text('FORCE SYNC NOW',
+                          style: TextStyle(fontSize: 15, letterSpacing: 1.5, fontWeight: FontWeight.bold)),
                       style: ElevatedButton.styleFrom(
                         backgroundColor: const Color(0xFFFF3F3F),
                         foregroundColor: Colors.white,
@@ -271,8 +363,13 @@ class _WidgetConfiguratorPageState extends State<WidgetConfiguratorPage> {
                         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
                         elevation: 4,
                       ),
-                      child: const Text('SYNC TO HOME SCREEN',
-                          style: TextStyle(fontSize: 16, letterSpacing: 1.5, fontWeight: FontWeight.bold)),
+                    ),
+                    const SizedBox(height: 8),
+                    const Center(
+                      child: Text(
+                        'Changes are saved & synced in real-time automatically.',
+                        style: TextStyle(fontSize: 11, color: Color(0x66FFFFFF), fontStyle: FontStyle.italic),
+                      ),
                     ),
                     const SizedBox(height: 48),
                   ],
@@ -316,7 +413,6 @@ class _WidgetConfiguratorPageState extends State<WidgetConfiguratorPage> {
     );
   }
 
-
   Widget _buildThemeRow() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -331,7 +427,10 @@ class _WidgetConfiguratorPageState extends State<WidgetConfiguratorPage> {
                 child: _ThemeButton(
                   label: entry.name.toUpperCase(),
                   isSelected: _themeMode == entry,
-                  onTap: () => setState(() => _themeMode = entry),
+                  onTap: () {
+                    setState(() => _themeMode = entry);
+                    _triggerLiveSync();
+                  },
                 ),
               ),
             ],
@@ -358,7 +457,10 @@ class _WidgetConfiguratorPageState extends State<WidgetConfiguratorPage> {
           children: [
             for (final color in _accentColors)
               GestureDetector(
-                onTap: () => setState(() => _accentColor = color),
+                onTap: () {
+                  setState(() => _accentColor = color);
+                  _triggerLiveSync();
+                },
                 child: Container(
                   margin: const EdgeInsets.only(right: 16),
                   width: 32,
